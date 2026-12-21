@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.tools/
+.local/
+web/.tmp/
+.env
+config/app.json
+*.log
+playwright-report/
+test-results/
+/screenshots/
+*.bak

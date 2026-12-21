@@ -1,0 +1,51 @@
+{
+  "name": "gift-exchange",
+  "version": "1.0.0",
+  "private": true,
+  "description": "交换礼物 — 简单、公平的匿名礼物交换网站（外部 MySQL）",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:server": "tsx watch server/src/index.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build": "npm run build:web && npm run build:server",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build:server": "tsc -p server/tsconfig.json",
+    "typecheck": "npm run typecheck:web && npm run typecheck:server",
+    "typecheck:web": "tsc -p web/tsconfig.json --noEmit",
+    "typecheck:server": "tsc -p server/tsconfig.json --noEmit",
+    "start": "node dist/server/index.js",
+    "test": "node --import tsx --test server/tests/unit.test.ts server/tests/api.test.ts",
+    "test:unit": "node --import tsx --test server/tests/unit.test.ts",
+    "test:api": "node --import tsx --test server/tests/api.test.ts",
+    "local:start": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/local-start.ps1",
+    "local:stop": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/local-stop.ps1"
+  },
+  "dependencies": {
+    "cookie-parser": "1.4.7",
+    "express": "4.21.2",
+    "helmet": "8.1.0",
+    "lucide-react": "0.468.0",
+    "luxon": "3.7.2",
+    "mysql2": "3.27.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-router-dom": "7.9.6"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "1.4.10",
+    "@types/express": "4.17.23",
+    "@types/luxon": "3.7.6",
+    "@types/node": "24.10.1",
+    "@types/react": "19.2.2",
+    "@types/react-dom": "19.2.2",
+    "@types/supertest": "7.2.1",
+    "@vitejs/plugin-react": "5.1.1",
+    "supertest": "7.3.2",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "vite": "7.2.4"
+  }
+}

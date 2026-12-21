@@ -1,0 +1,19 @@
+{
+  "timezone": "Asia/Shanghai",
+  "initialDeadlineAt": "2026-12-25T20:00:00+08:00",
+  "database": {
+    "host": "mysql.example.com",
+    "port": 3306,
+    "name": "gift_exchange",
+    "user": "gift_exchange",
+    "password": "CHANGE-THIS-database-password",
+    "ssl": false,
+    "sslRejectUnauthorized": true,
+    "connectionLimit": 10
+  },
+  "admin": {
+    "username": "admin",
+    "password": "CHANGE-THIS-admin-password"
+  },
+  "encryptionKey": "REPLACE_WITH_OUTPUT_OF__openssl_rand_base64_32"
+}

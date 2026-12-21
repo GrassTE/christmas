@@ -1,0 +1,51 @@
+name: gift-exchange
+
+# 只部署应用；MySQL 使用外部服务器，连接信息在 config/app.json 的 database 中。
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gift-exchange:latest
+    restart: unless-stopped
+    init: true
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      TZ: UTC
+      APP_CONFIG_PATH: /app/config/app.json
+      MIGRATIONS_DIR: /app/migrations
+      STATIC_DIR: /app/dist/web
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-80}
+      ADMIN_AUTH_RATE_LIMIT_MAX: ${ADMIN_AUTH_RATE_LIMIT_MAX:-30}
+    ports:
+      - "${APP_PORT:-8080}:3000"
+    volumes:
+      - ./config:/app/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # 若外部 MySQL 运行在 Docker 宿主机的 3306 上，可在 config/app.json 的
+    # database.host 填 host.docker.internal（Docker Desktop / Linux 均可）。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 15s
