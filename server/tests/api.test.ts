@@ -29,6 +29,13 @@ const config: AppConfig = {
   timezone: 'Asia/Shanghai',
   initialDeadlineAt: null,
   database: testDatabase,
+  tracking: {
+    provider: 'none',
+    customer: '',
+    key: '',
+    timeoutMs: 8000,
+    refreshCooldownSeconds: 20,
+  },
   admin: { username: 'test-admin', password: 'AdminPass#12345' },
   encryptionKey: randomBytes(32).toString('base64'),
 };
@@ -64,6 +71,7 @@ describe('Gift Exchange API integration', { skip: hasTestDb ? false : 'Set TEST_
     try {
       await connection.query('SET FOREIGN_KEY_CHECKS = 0');
       for (const table of [
+        'shipments',
         'assignments',
         'shipping_profiles',
         'sessions',
@@ -803,6 +811,281 @@ describe('Gift Exchange API integration', { skip: hasTestDb ? false : 'Set TEST_
 
     const rows = await pool.query<any[]>('SELECT COUNT(*) AS c FROM assignments');
     assert.equal(Number(rows[0][0].c), 4);
+  });
+
+  it('lets a giver submit a tracking number after the draw; only the recipient sees it, with progress snapshots', async () => {
+    const admin = await loginAdmin();
+    const info = fixtureInformation(4);
+    const eligibleNames = nicknames.slice(0, 4);
+    const excludedName = nicknames[4]!;
+    const agents: Record<string, Agent> = {};
+    for (let i = 0; i < 4; i += 1) {
+      agents[eligibleNames[i]!] = await register(eligibleNames[i]!);
+      await submitShipping(agents[eligibleNames[i]!]!, info[i]!);
+    }
+    agents[excludedName] = await register(excludedName);
+
+    const giverName = eligibleNames[0]!;
+    const giverAgent = agents[giverName]!;
+    const trackingPayload = { carrierCode: 'shunfeng', trackingNumber: 'SF1234567890' };
+
+    // Before the draw, no tracking number may be submitted.
+    assertAppError(
+      await giverAgent.put('/api/me/tracking').set(CSRF).send(trackingPayload),
+      409,
+      'NOT_DRAWN',
+    );
+
+    await setDeadline(admin, new Date(Date.now() + 60_000).toISOString());
+    await expireDeadlineNow();
+    assert.equal(await runSchedulerTick(pool, config), true);
+    const overview = await admin.get('/api/admin/overview');
+    const pairs = overview.body.assignments as Array<{ giverNickname: string; recipientNickname: string }>;
+    const recipientName = pairs.find((pair) => pair.giverNickname === giverName)!.recipientNickname;
+    const recipientAgent = agents[recipientName]!;
+    const excludedAgent = agents[excludedName]!;
+
+    const before = await giverAgent.get('/api/me');
+    assert.deepEqual(before.body.tracking, { outgoing: null, incoming: null });
+
+    const invalid = await giverAgent
+      .put('/api/me/tracking')
+      .set(CSRF)
+      .send({ carrierCode: 'bogus', trackingNumber: '!' });
+    assertAppError(invalid, 400, 'VALIDATION_ERROR');
+    assert.ok(invalid.body.error.fields.carrierCode);
+    assert.ok(invalid.body.error.fields.trackingNumber);
+
+    assertAppError(
+      await excludedAgent.put('/api/me/tracking').set(CSRF).send(trackingPayload),
+      403,
+      'NOT_ELIGIBLE',
+    );
+    assertAppError(
+      await request(app).put('/api/me/tracking').set(CSRF).send(trackingPayload),
+      401,
+      'UNAUTHENTICATED',
+    );
+    assertAppError(
+      await request(app).put('/api/me/tracking').send(trackingPayload),
+      403,
+      'CSRF_REJECTED',
+    );
+
+    // Provider is intentionally "none" in tests: the number is still saved,
+    // and the unavailable-progress state explains why no events are shown.
+    const saved = await giverAgent
+      .put('/api/me/tracking')
+      .set(CSRF)
+      .send({ carrierCode: 'shunfeng', trackingNumber: '  sf 1234-5678  ' });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal(saved.body.tracking.outgoing.carrierCode, 'shunfeng');
+    assert.equal(saved.body.tracking.outgoing.carrierName, '顺丰速运');
+    assert.equal(saved.body.tracking.outgoing.trackingNumber, 'SF1234-5678');
+    assert.equal(saved.body.tracking.outgoing.progress.available, false);
+    assert.equal(saved.body.tracking.outgoing.progress.events.length, 0);
+    assert.match(saved.body.tracking.outgoing.progress.message, /未配置物流查询 API/);
+    assert.ok(saved.body.tracking.outgoing.progress.syncedAt);
+    assert.ok(saved.body.tracking.outgoing.submittedAt);
+    assert.equal(saved.body.tracking.incoming, null);
+    assert.ok(saved.body.serverTime);
+
+    // The recipient gets the tracking number, but no giver identity fields.
+    const recipientMe = await recipientAgent.get('/api/me');
+    const incoming = recipientMe.body.tracking.incoming;
+    assert.ok(incoming);
+    assert.equal(incoming.trackingNumber, 'SF1234-5678');
+    assert.equal(incoming.carrierName, '顺丰速运');
+    assert.deepEqual(Object.keys(incoming).sort(), [
+      'carrierCode',
+      'carrierName',
+      'progress',
+      'submittedAt',
+      'trackingNumber',
+      'updatedAt',
+    ]);
+    assert.equal(JSON.stringify(incoming).includes(giverName), false);
+    assert.equal('giverNickname' in incoming, false);
+    assert.equal('giverUserId' in incoming, false);
+    assert.equal(JSON.stringify(recipientMe.body).includes('giverNickname'), false);
+
+    // Neither other givers, the excluded user, nor the admin overview see the number.
+    for (const name of eligibleNames) {
+      if (name === giverName || name === recipientName) continue;
+      const otherMe = await agents[name]!.get('/api/me');
+      assert.equal(JSON.stringify(otherMe.body).includes('SF1234-5678'), false, `leak to ${name}`);
+      assert.equal(otherMe.body.tracking.incoming, null);
+      assert.equal(otherMe.body.tracking.outgoing, null);
+    }
+    const excludedMe = await excludedAgent.get('/api/me');
+    assert.deepEqual(excludedMe.body.tracking, { outgoing: null, incoming: null });
+    assert.equal(JSON.stringify(excludedMe.body).includes('SF1234-5678'), false);
+    const overviewAfter = await admin.get('/api/admin/overview');
+    assert.equal(JSON.stringify(overviewAfter.body).includes('SF1234-5678'), false);
+
+    // Progress snapshots stored by the provider sync are returned to both
+    // sides, newest event first, without leaking raw courier payloads.
+    const events = [
+      { time: '2026-12-21 12:00:00', context: '快件已签收，签收人：本人', location: '上海市浦东新区' },
+      { time: '2026-12-21 08:00:00', context: '快件正在派送中', location: '上海市浦东新区' },
+    ];
+    const [giverRows] = await pool.query<any[]>('SELECT id FROM users WHERE nickname = ?', [giverName]);
+    await pool.query(
+      `UPDATE shipments
+          SET progress_state = ?, progress_state_label = ?, progress_description = ?,
+              progress_events = ?, progress_source = ?, progress_error = NULL,
+              last_synced_at = UTC_TIMESTAMP(3)
+        WHERE giver_user_id = ?`,
+      ['3', '已签收', events[0]!.context, JSON.stringify(events), 'kuaidi100_public', giverRows[0].id],
+    );
+    const giverMe = await giverAgent.get('/api/me');
+    assert.equal(giverMe.body.tracking.outgoing.progress.available, true);
+    assert.equal(giverMe.body.tracking.outgoing.progress.stateCode, '3');
+    assert.equal(giverMe.body.tracking.outgoing.progress.stateLabel, '已签收');
+    assert.deepEqual(giverMe.body.tracking.outgoing.progress.events, events);
+    const recipientMe2 = await recipientAgent.get('/api/me');
+    assert.deepEqual(recipientMe2.body.tracking.incoming.progress.events, events);
+    assert.equal(recipientMe2.body.tracking.incoming.progress.stateLabel, '已签收');
+    assert.equal(JSON.stringify(recipientMe2.body.tracking.incoming).includes(giverName), false);
+
+    // Updating the number resets the cached progress and propagates to the recipient.
+    const updated = await giverAgent
+      .put('/api/me/tracking')
+      .set(CSRF)
+      .send({ carrierCode: 'yuantong', trackingNumber: 'yt 9876 5432 10' });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(updated.body.tracking.outgoing.carrierName, '圆通速递');
+    assert.equal(updated.body.tracking.outgoing.trackingNumber, 'YT9876543210');
+    assert.equal(updated.body.tracking.outgoing.progress.available, false);
+    assert.equal(updated.body.tracking.outgoing.progress.events.length, 0);
+    assert.equal(JSON.stringify(updated.body).includes('SF1234-5678'), false);
+
+    const recipientMe3 = await recipientAgent.get('/api/me');
+    assert.equal(recipientMe3.body.tracking.incoming.trackingNumber, 'YT9876543210');
+    assert.equal(recipientMe3.body.tracking.incoming.carrierName, '圆通速递');
+    assert.equal(JSON.stringify(recipientMe3.body).includes('SF1234-5678'), false);
+
+    // Refresh endpoint returns the current tracking view; cooldown-safe with no provider.
+    const refreshUnauth = await request(app).post('/api/me/tracking/refresh').set(CSRF);
+    assertAppError(refreshUnauth, 401, 'UNAUTHENTICATED');
+    const refreshed = await recipientAgent.post('/api/me/tracking/refresh').set(CSRF).send({});
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+    assert.equal(refreshed.body.tracking.incoming.trackingNumber, 'YT9876543210');
+    assert.equal(refreshed.body.tracking.outgoing, null);
+    assert.ok(refreshed.body.serverTime);
+  });
+
+  it('restarts the countdown as a new round, clearing the previous draw and tracking while keeping accounts and shipping', async () => {
+    const admin = await loginAdmin();
+    const info = fixtureInformation(4);
+    const eligibleNames = nicknames.slice(0, 4);
+    const agents: Agent[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const agent = await register(eligibleNames[i]!);
+      await submitShipping(agent, info[i]!);
+      agents.push(agent);
+    }
+
+    // Complete a round with one submitted tracking number.
+    await setDeadline(admin, new Date(Date.now() + 60_000).toISOString());
+    await expireDeadlineNow();
+    assert.equal(await runSchedulerTick(pool, config), true);
+    const tracking = await agents[0]!
+      .put('/api/me/tracking')
+      .set(CSRF)
+      .send({ carrierCode: 'shunfeng', trackingNumber: 'SF1234567890' });
+    assert.equal(tracking.status, 200, JSON.stringify(tracking.body));
+    const [shipmentsBefore] = await pool.query<any[]>('SELECT COUNT(*) AS c FROM shipments');
+    assert.equal(Number(shipmentsBefore[0].c), 1);
+
+    // CSRF and input validation.
+    assertAppError(
+      await admin.post('/api/admin/countdown/restart').send({ durationMinutes: 30 }),
+      403,
+      'CSRF_REJECTED',
+    );
+    for (const body of [
+      {},
+      { durationMinutes: 0 },
+      { durationMinutes: 10081 },
+      { durationMinutes: 1.5 },
+      { durationMinutes: '30' },
+    ]) {
+      const invalid = await admin
+        .post('/api/admin/countdown/restart')
+        .set(CSRF)
+        .send(body as Record<string, unknown>);
+      assertAppError(invalid, 400, 'VALIDATION_ERROR');
+      assert.ok(invalid.body.error.fields?.durationMinutes);
+    }
+
+    const before = Date.now();
+    const restarted = await admin
+      .post('/api/admin/countdown/restart')
+      .set(CSRF)
+      .send({ durationMinutes: 30 });
+    const after = Date.now();
+    assert.equal(restarted.status, 200, JSON.stringify(restarted.body));
+    assert.equal(restarted.body.exchange.status, 'collecting');
+    assert.equal(restarted.body.exchange.phase, 'open');
+    assert.equal(restarted.body.exchange.drawnAt, null);
+    assert.equal(restarted.body.exchange.assignments, undefined);
+    assert.equal(restarted.body.assignments, null);
+    assert.equal(restarted.body.exchange.assignmentCount, 0);
+    assert.equal(restarted.body.exchange.registeredCount, 4);
+    assert.equal(restarted.body.exchange.eligibleCount, 4);
+    assert.equal(restarted.body.exchange.incompleteCount, 0);
+    const newDeadlineMs = Date.parse(restarted.body.exchange.deadlineAt);
+    assert.ok(newDeadlineMs >= before + 30 * 60_000 - 2_000);
+    assert.ok(newDeadlineMs <= after + 30 * 60_000 + 2_000);
+    assert.equal(restarted.body.auditLogs[0].action, 'countdown_restarted');
+    assert.ok(restarted.body.auditLogs.some((entry: any) => entry.action === 'draw_completed'));
+    assert.ok(restarted.body.participants.every((p: any) => p.hasShippingInfo && p.includedInDraw));
+
+    const [assignmentsAfter] = await pool.query<any[]>('SELECT COUNT(*) AS c FROM assignments');
+    const [shipmentsAfter] = await pool.query<any[]>('SELECT COUNT(*) AS c FROM shipments');
+    const [profilesAfter] = await pool.query<any[]>('SELECT COUNT(*) AS c FROM shipping_profiles');
+    const [usersAfter] = await pool.query<any[]>('SELECT COUNT(*) AS c FROM users');
+    assert.equal(Number(assignmentsAfter[0].c), 0);
+    assert.equal(Number(shipmentsAfter[0].c), 0);
+    assert.equal(Number(profilesAfter[0].c), 4);
+    assert.equal(Number(usersAfter[0].c), 4);
+
+    // The previous giver is now a regular collecting-phase participant again:
+    // shipping data is retained, but the old assignment and tracking are gone.
+    const giverMe = await agents[0]!.get('/api/me');
+    assert.equal(giverMe.body.exchange.phase, 'open');
+    assert.equal(giverMe.body.assignment, null);
+    assert.deepEqual(giverMe.body.tracking, { outgoing: null, incoming: null });
+    assert.equal(giverMe.body.shipping.recipientName, info[0]!.recipientName);
+    assert.equal(giverMe.body.participation.includedInDraw, true);
+
+    // Registration is open again; a new account does not change eligible count.
+    await register('新加入');
+    const publicAfter = await request(app).get('/api/public/config');
+    assert.equal(publicAfter.body.exchange.registrationOpen, true);
+    const overviewOpen = await admin.get('/api/admin/overview');
+    assert.equal(overviewOpen.body.exchange.registeredCount, 5);
+    assert.equal(overviewOpen.body.exchange.eligibleCount, 4);
+
+    // At the new deadline the same four eligible users can be drawn again.
+    await expireDeadlineNow();
+    assert.equal(await runSchedulerTick(pool, config), true);
+    const redrawn = await admin.get('/api/admin/overview');
+    assert.equal(redrawn.body.exchange.phase, 'drawn');
+    assert.equal(redrawn.body.exchange.assignmentCount, 4);
+    assert.equal(redrawn.body.assignments.length, 4);
+    validatePairs(redrawn.body.assignments, eligibleNames);
+    assert.equal(redrawn.body.auditLogs[0].action, 'draw_completed');
+    assert.ok(redrawn.body.auditLogs.some((entry: any) => entry.action === 'countdown_restarted'));
+
+    // Tracking submission works again in the new round.
+    const retracked = await agents[0]!
+      .put('/api/me/tracking')
+      .set(CSRF)
+      .send({ carrierCode: 'yuantong', trackingNumber: 'YT9876543210' });
+    assert.equal(retracked.status, 200, JSON.stringify(retracked.body));
+    assert.equal(retracked.body.tracking.outgoing.trackingNumber, 'YT9876543210');
   });
 
   it('rate-limits repeated authentication attempts with Retry-After', async () => {

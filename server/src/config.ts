@@ -13,10 +13,21 @@ export interface DatabaseConfig {
   connectionLimit: number;
 }
 
+export type TrackingProvider = 'none' | 'kuaidi100_public' | 'kuaidi100';
+
+export interface TrackingConfig {
+  provider: TrackingProvider;
+  customer: string;
+  key: string;
+  timeoutMs: number;
+  refreshCooldownSeconds: number;
+}
+
 export interface AppConfig {
   timezone: string;
   initialDeadlineAt: string | null;
   database: DatabaseConfig;
+  tracking: TrackingConfig;
   admin: {
     username: string;
     password: string;
@@ -183,6 +194,71 @@ export function loadConfig(configPath = defaultConfigPath()): AppConfig {
     initialDeadlineAt = dt.toUTC().toISO({ suppressMilliseconds: false });
   }
 
+  // Optional shipment tracking API configuration. Missing block = disabled.
+  let tracking: TrackingConfig = {
+    provider: 'none',
+    customer: '',
+    key: '',
+    timeoutMs: 8000,
+    refreshCooldownSeconds: 20,
+  };
+  if (obj.tracking !== undefined) {
+    if (!obj.tracking || typeof obj.tracking !== 'object' || Array.isArray(obj.tracking)) {
+      fail('tracking 必须是包含 provider 等字段的对象。');
+    }
+    const trackingObj = obj.tracking as Record<string, unknown>;
+    const provider = trackingObj.provider ?? 'none';
+    if (provider !== 'none' && provider !== 'kuaidi100_public' && provider !== 'kuaidi100') {
+      fail('tracking.provider 只能是 none、kuaidi100_public 或 kuaidi100。');
+    }
+    const customer =
+      trackingObj.customer === undefined
+        ? ''
+        : typeof trackingObj.customer === 'string'
+          ? trackingObj.customer.trim()
+          : fail('tracking.customer 必须是字符串。');
+    const key =
+      trackingObj.key === undefined
+        ? ''
+        : typeof trackingObj.key === 'string'
+          ? trackingObj.key.trim()
+          : fail('tracking.key 必须是字符串。');
+    if (provider === 'kuaidi100' && (!customer || !key)) {
+      fail('tracking.provider 为 kuaidi100 时必须填写 tracking.customer 与 tracking.key。');
+    }
+    let timeoutMs = 8000;
+    if (trackingObj.timeoutMs !== undefined) {
+      if (
+        typeof trackingObj.timeoutMs !== 'number' ||
+        !Number.isInteger(trackingObj.timeoutMs) ||
+        trackingObj.timeoutMs < 1000 ||
+        trackingObj.timeoutMs > 20000
+      ) {
+        fail('tracking.timeoutMs 必须是 1000–20000 的整数。');
+      }
+      timeoutMs = trackingObj.timeoutMs;
+    }
+    let refreshCooldownSeconds = 20;
+    if (trackingObj.refreshCooldownSeconds !== undefined) {
+      if (
+        typeof trackingObj.refreshCooldownSeconds !== 'number' ||
+        !Number.isInteger(trackingObj.refreshCooldownSeconds) ||
+        trackingObj.refreshCooldownSeconds < 5 ||
+        trackingObj.refreshCooldownSeconds > 3600
+      ) {
+        fail('tracking.refreshCooldownSeconds 必须是 5–3600 的整数。');
+      }
+      refreshCooldownSeconds = trackingObj.refreshCooldownSeconds;
+    }
+    tracking = {
+      provider: provider as TrackingProvider,
+      customer,
+      key,
+      timeoutMs,
+      refreshCooldownSeconds,
+    };
+  }
+
   return {
     timezone,
     initialDeadlineAt,
@@ -196,6 +272,7 @@ export function loadConfig(configPath = defaultConfigPath()): AppConfig {
       sslRejectUnauthorized: dbSslRejectUnauthorized,
       connectionLimit: dbConnectionLimit,
     },
+    tracking,
     admin: { username, password },
     encryptionKey,
   };

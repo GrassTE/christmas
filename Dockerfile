@@ -20,6 +20,7 @@ RUN npm run build
 FROM node:24-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
     PORT=3000 \
     APP_CONFIG_PATH=/app/config/app.json \
     MIGRATIONS_DIR=/app/migrations \
@@ -30,7 +31,12 @@ RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 COPY --from=build /app/dist ./dist
 COPY migrations ./migrations
-COPY config ./config
+
+# Config is mounted read-only at runtime (compose.yaml mounts ./config).
+# Never bake config/app.json into the image: it contains the DB password,
+# admin credentials and encryptionKey. Creating the directory also lets the
+# image build from a clean checkout where the gitignored config file is absent.
+RUN mkdir -p /app/config && chown 1000:1000 /app/config
 
 # The official node image ships an unprivileged uid/gid 1000 ("node").
 USER 1000:1000

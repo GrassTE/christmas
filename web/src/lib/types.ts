@@ -62,11 +62,43 @@ export interface AssignmentInfo {
   drawnAt: string;
 }
 
+export interface TrackingEvent {
+  time: string;
+  context: string;
+  location: string | null;
+}
+
+export interface TrackingProgress {
+  available: boolean;
+  stateCode: string | null;
+  stateLabel: string;
+  description: string;
+  events: TrackingEvent[];
+  syncedAt: string | null;
+  source: string | null;
+  message: string | null;
+}
+
+export interface TrackingInfo {
+  carrierCode: string;
+  carrierName: string;
+  trackingNumber: string;
+  submittedAt: string;
+  updatedAt: string;
+  progress: TrackingProgress;
+}
+
+export interface UserTrackingInfo {
+  outgoing: TrackingInfo | null;
+  incoming: TrackingInfo | null;
+}
+
 export interface MeInfo extends PublicConfig {
   user: UserInfo;
   shipping: ShippingInfo | null;
   participation: ParticipationInfo;
   assignment: AssignmentInfo | null;
+  tracking: UserTrackingInfo;
 }
 
 export interface AdminParticipant {
@@ -108,6 +140,16 @@ export interface ShippingPayload {
 export interface ShippingSaveResult {
   shipping: ShippingInfo;
   participation: ParticipationInfo;
+  serverTime: string;
+}
+
+export interface TrackingPayload {
+  carrierCode: string;
+  trackingNumber: string;
+}
+
+export interface TrackingSaveResult {
+  tracking: UserTrackingInfo;
   serverTime: string;
 }
 

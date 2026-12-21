@@ -5,9 +5,11 @@ dist
 web/.tmp
 .git
 .gitignore
+.github
 .env
 .env.*
 !.env.example
+config/app.json
 *.log
 docs
 screenshots

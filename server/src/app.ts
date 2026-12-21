@@ -47,10 +47,12 @@ import {
   getAdminOverview,
   getPublicConfig,
   getUserDashboard,
+  restartCountdown,
   updateDeadline,
   upsertShipping,
 } from './exchange.js';
 import { FixedWindowRateLimiter } from './rateLimit.js';
+import { refreshTracking, submitTracking, validateTrackingInput } from './tracking.js';
 import {
   parseDeadlineAt,
   validateAdminLoginInput,
@@ -326,6 +328,21 @@ export function createApp({ config, env, pool }: AppDependencies): Express {
     }),
   );
 
+  app.put(
+    '/api/me/tracking',
+    asyncRoute(async (req, res) => {
+      const input = validateTrackingInput(bodyOf(req));
+      res.json(await submitTracking(pool, config, req.authUser!.id, input));
+    }),
+  );
+
+  app.post(
+    '/api/me/tracking/refresh',
+    asyncRoute(async (req, res) => {
+      res.json(await refreshTracking(pool, config, req.authUser!.id));
+    }),
+  );
+
   // -------------------------------------------------------------------------
   // Administrator authentication
   // -------------------------------------------------------------------------
@@ -386,6 +403,19 @@ export function createApp({ config, env, pool }: AppDependencies): Express {
           : undefined;
       const targetMs = parseDeadlineAt(rawDeadline);
       res.json(await updateDeadline(pool, config, req.authAdmin!.username, targetMs));
+    }),
+  );
+
+  app.post(
+    '/api/admin/countdown/restart',
+    asyncRoute(async (req, res) => {
+      const body = bodyOf(req);
+      const rawDuration =
+        body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>).durationMinutes
+          : undefined;
+      const durationMinutes = typeof rawDuration === 'number' ? rawDuration : Number.NaN;
+      res.json(await restartCountdown(pool, config, req.authAdmin!.username, durationMinutes));
     }),
   );
 

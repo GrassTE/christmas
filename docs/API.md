@@ -42,7 +42,7 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
 | `open` | collecting 且 `now < deadlineAt` | 收件信息征集中 |
 | `pending_draw` | collecting 且已到截止时间，且达到最低人数 | 已到点，自动开奖即将完成（客户端应短轮询） |
 | `blocked` | collecting 且已到截止时间，但合格人数不足 3 | 无法完成“不送自己、不互送”的完全洗牌；等待管理员延长截止时间 |
-| `drawn` | completed | 本轮已开奖，结果锁定 |
+| `drawn` | completed | 本轮已开奖，结果锁定（管理员可「重新开始倒计时」开启新一轮） |
 
 `minParticipants = 3`。合格参与者 = 已注册且已保存完整收件信息的普通用户。
 
@@ -52,7 +52,7 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
 - 到达截止时间且合格人数 ≥ 3 时，服务端在约 1 秒内**自动洗牌**；服务重启后也会补做。
 - 洗牌是均匀随机的合法排列：每位合格者恰好送出 1 份、收到 1 份；**不送自己、不互送（不存在 A→B 且 B→A）**。因此最低需要 3 人。
 - 合格人数不足 3 时不会产生任何结果，管理员可将截止时间改到未来以重新开放收集。
-- 开奖后结果永久锁定，截止时间与收件信息不可再修改；新用户注册关闭，已有用户仍可登录。
+- 开奖后当前轮次结果锁定，截止时间与收件信息不可再修改；新用户注册关闭，已有用户仍可登录。管理员可用 `POST /api/admin/countdown/restart` **重新开始倒计时**开启新一轮：清除上一轮配对结果、快递单号与开奖时间，保留账号、登录状态与已填写的收件信息，重新开放注册并开始新的倒计时；旧操作日志保留。该操作不可恢复上一轮结果。
 
 ## 公共接口
 
@@ -147,7 +147,11 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
     "includedInDraw": true,
     "shippingUpdatedAt": "2026-12-21T09:29:00.000Z"
   },
-  "assignment": null
+  "assignment": null,
+  "tracking": {
+    "outgoing": null,
+    "incoming": null
+  }
 }
 ```
 
@@ -168,7 +172,9 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
 }
 ```
 
-开奖后未参与抽签的用户：`shipping: null`、`assignment: null`、`participation.hasShippingInfo: false`、`participation.includedInDraw: false`。  
+- `tracking.outgoing`：当前用户作为送礼人提交的快递单号及物流进度；开奖前/未提交时为 `null`。
+- `tracking.incoming`：当前用户即将收到的礼物的快递单号及物流进度（由送礼人提交）；未提交时为 `null`。**不包含送礼人昵称、用户 id 或任何可识别身份字段**；管理员概览接口也不返回快递单号。
+- 开奖后未参与抽签的用户：`shipping: null`、`assignment: null`、`tracking: { outgoing: null, incoming: null }`、`participation.hasShippingInfo: false`、`participation.includedInDraw: false`。  
 开奖前未填写信息的用户：`shipping: null`、`assignment: null`、`participation.hasShippingInfo: false`。
 
 ### `PUT /api/me/shipping`
@@ -214,6 +220,66 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
 ```
 
 首次保存与截止前更新均使用此接口（upsert）。
+
+### 快递单号与物流进度对象
+
+`tracking.outgoing` 与 `tracking.incoming` 使用同一结构（`incoming` 不泄露送礼人身份）：
+
+```json
+{
+  "carrierCode": "shunfeng",
+  "carrierName": "顺丰速运",
+  "trackingNumber": "SF1234567890",
+  "submittedAt": "2026-12-21T10:32:00.000Z",
+  "updatedAt": "2026-12-21T10:32:00.000Z",
+  "progress": {
+    "available": true,
+    "stateCode": "3",
+    "stateLabel": "已签收",
+    "description": "快件已签收，签收人：本人",
+    "events": [
+      { "time": "2026-12-21 15:20:00", "context": "快件已签收，签收人：本人", "location": "上海市浦东新区" },
+      { "time": "2026-12-21 09:05:00", "context": "快件正在派送中，请保持电话畅通", "location": "上海市浦东新区" }
+    ],
+    "syncedAt": "2026-12-21T10:33:02.000Z",
+    "source": "kuaidi100_public",
+    "message": null
+  }
+}
+```
+
+- `events` 统一按时间**从新到旧**排序（最多 60 条）；只保留快递公司事件的时间、描述、地点，不返回原始接口的其它字段（如发件人/收件人信息）。
+- `progress.available`：是否已有可展示的物流状态或轨迹。
+- `progress.stateLabel`：中文状态，如“运输中 / 已揽收 / 派送中 / 已签收 / 暂无物流信息 / 物流进度暂不可用 / 尚未查询”。
+- `progress.message`：查询失败、未配置查询或暂无结果时的说明（不阻断单号保存与展示）；有缓存轨迹时仍会返回已有事件。
+- `progress.source`：`kuaidi100_public`（快递100 公共查询）、`kuaidi100`（快递100 官方实时查询）或 `null`。
+- 查询 API 失败/超时不会导致提交或刷新接口 5xx；单号始终保存，失败原因写入 `progress.message`。
+- `progress.syncedAt` 为最近一次向物流 API 发起查询（或尝试）的时间；服务端按 `tracking.refreshCooldownSeconds` 对同一运单做冷却，避免频繁请求外部接口。
+
+允许的 `carrierCode`：`shunfeng`（顺丰速运）、`zhongtong`（中通快递）、`yuantong`（圆通速递）、`shentong`（申通快递）、`yunda`（韵达快递）、`jd`（京东物流）、`ems`（EMS）、`youzhengguonei`（邮政快递包裹）、`jtexpress`（极兔速递）、`debangwuliu`（德邦快递）、`other`（其他 / 不确定；只保存与展示单号，不自动查询）。
+
+### `PUT /api/me/tracking`
+
+开奖后，由送礼人为自己的送礼对象提交/更新快递单号：
+
+```json
+{ "carrierCode": "shunfeng", "trackingNumber": "SF 1234 5678 90" }
+```
+
+- 单号会去除所有空白并转大写；校验为 6–40 位字母、数字或连字符；`carrierCode` 必须在上述列表中。失败返回 `400 VALIDATION_ERROR`，`fields` 可含 `carrierCode`、`trackingNumber`。
+- 仅 `status === 'completed'` 时允许：开奖前返回 `409 NOT_DRAWN`（`message: "开奖后才能填写快递单号。"`）；无本轮送礼对象的用户返回 `403 NOT_ELIGIBLE`。
+- 每个送礼人只有一条当前运单（按 `giver_user_id` upsert）；重复提交相同单号不会重置进度；修改快递公司或单号会清除旧进度并立即重新查询一次。
+- 保存后服务端会尝试查询一次物流进度（受超时与冷却限制）；即使查询失败，`200` 仍返回保存后的单号及 `progress.message`。
+- 成功 `200`：`{ "tracking": { "outgoing": TrackingInfo, "incoming": TrackingInfo | null }, "serverTime": "..." }`（结构见上）。
+- 收礼人通过自己的 `GET /api/me` 的 `tracking.incoming` 获取同一单号与进度；除该收礼人与送礼人本人外，其他用户和后台概览接口都看不到该单号。
+
+### `POST /api/me/tracking/refresh`
+
+刷新当前用户相关的物流进度：会分别同步 `outgoing`（当前用户寄出的礼物）与 `incoming`（当前用户将收到的礼物）对应的运单，随后返回与 `PUT /api/me/tracking` 相同的 `{ tracking, serverTime }` 结构。
+
+- 请求体可为空；需要登录与 CSRF 请求头。
+- 对每个运单遵循服务端冷却时间（`tracking.refreshCooldownSeconds`，默认 20 秒）；冷却内不会重复请求外部 API，直接返回当前缓存视图。页面在进度过期时也会自动调用此接口。
+- 没有任何运单时返回 `{ "tracking": { "outgoing": null, "incoming": null }, "serverTime": "..." }`，不报错。
 
 ## 管理员认证
 
@@ -293,6 +359,20 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
 - 成功 `200`：返回与 `GET /api/admin/overview` 相同结构的完整对象。
 - 写入一条审计日志 `deadline_updated`。
 
+### `POST /api/admin/countdown/restart`
+
+「重新开始倒计时」：开始新一轮并重置倒计时。**可在任意阶段调用，包括已开奖之后**（已开奖后也是再次测试 / 开启新一轮的入口）。
+
+请求：`{ "durationMinutes": 30 }`
+
+- `durationMinutes`：必填，1–10080 的整数分钟；否则 `400 VALIDATION_ERROR`，带 `fields.durationMinutes`。
+- 成功 `200`：返回与 `GET /api/admin/overview` 相同结构的完整对象，此时 `exchange.status: "collecting"`、`phase: "open"`、`drawnAt: null`、`assignments: null`，`deadlineAt` 约等于服务端当前时间 + `durationMinutes`。
+- 清除：当前轮次的 `assignments`（配对结果）、`shipments`（快递单号与物流快照）、`exchange_state.drawn_at`，并解除已开奖锁定。
+- 保留：所有 `users`、`sessions`（用户和管理员仍保持登录）、`shipping_profiles`（已填写的收件信息仍有效，参与者可在新截止前修改）、旧 `audit_logs`。
+- 成功后 `registrationOpen` 重新为 `true`、`eligibleCount` 等于仍保留收件信息的参与人数；到新截止时间后会重新自动开奖（不足 3 人则进入 `blocked`）。
+- 写入一条审计日志 `countdown_restarted`（actor 为当前管理员用户名），不删除旧日志。
+- 清除的配对结果和快递单号无法恢复；页面会先显示确认区，要求管理员二次确认。
+
 ### `POST /api/admin/draw`
 
 请求体为空。用于到点后手动补触发；正常情况下调度器已自动完成。服务端在事务与行锁中再次校验并开奖。
@@ -321,7 +401,8 @@ type ExchangePhase = 'waiting' | 'open' | 'pending_draw' | 'blocked' | 'drawn';
 - 公共：`countdown`、`countdown-days`、`countdown-hours`、`countdown-minutes`、`countdown-seconds`、`toast`。
 - 首页：`landing-page`、`tab-login`、`tab-register`、`login-form`、`login-nickname`、`login-password`、`login-submit`、`login-error`、`register-form`、`register-nickname`、`register-password`、`register-confirm-password`、`register-submit`、`register-error`、`admin-entry-link`。
 - 用户控制台：`user-dashboard`、`user-greeting`、`user-logout`、`deadline-label`、`phase-label`、`shipping-form`、`shipping-save`、`shipping-saved`、`shipping-error`、`shipping-readonly-note`、`blocked-notice`、`pending-draw`、`waiting-notice`、`not-in-draw`、`assignment-card`、`recipient-nickname`、`recipient-name`、`recipient-phone`、`recipient-address`、`copy-address`。
+- 物流追踪（开奖后）：`outgoing-tracking`、`tracking-saved`、`tracking-form`、`tracking-carrier`、`tracking-number`、`tracking-submit`、`tracking-error`、`outgoing-tracking-carrier`、`outgoing-tracking-number`、`copy-outgoing-tracking`、`outgoing-tracking-progress`、`outgoing-tracking-status`、`outgoing-tracking-events`、`outgoing-tracking-message`、`outgoing-tracking-refresh`；`incoming-tracking`、`incoming-tracking-empty`、`incoming-tracking-carrier`、`incoming-tracking-number`、`copy-incoming-tracking`、`incoming-tracking-progress`、`incoming-tracking-status`、`incoming-tracking-events`、`incoming-tracking-message`、`incoming-tracking-refresh`。
 - 管理员登录：`admin-login-page`、`admin-username`、`admin-password`、`admin-login-submit`、`admin-login-error`、`admin-back-link`。
-- 管理后台：`admin-dashboard`、`admin-logout`、`admin-deadline-form`、`admin-deadline-input`、`admin-deadline-submit`、`admin-deadline-error`、`admin-deadline-label`、`admin-draw-button`、`admin-draw-error`、`admin-stat-registered`、`admin-stat-eligible`、`admin-stat-incomplete`、`admin-stat-phase`、`admin-participants`、`admin-assignments`、`admin-audit-log`。
+- 管理后台：`admin-dashboard`、`admin-logout`、`admin-server-time`、`admin-deadline-form`、`admin-deadline-input`、`admin-deadline-submit`、`admin-deadline-error`、`admin-deadline-label`、`admin-draw-button`、`admin-draw-error`、`admin-stat-registered`、`admin-stat-eligible`、`admin-stat-incomplete`、`admin-stat-phase`、`admin-participants`、`admin-assignments`、`admin-audit-log`、`admin-restart-panel`、`admin-restart-duration`、`admin-restart-button`、`admin-restart-confirm`、`admin-restart-cancel`、`admin-restart-error`、`admin-restart-success`。
 
-输入框必须使用正确的 `<label for>`（可见标签：`昵称`、`密码`、`确认密码`、`收件人姓名`、`收件手机号`、`收件地址`、`管理员用户名`、`管理员密码`），并保留 `name` 属性（`nickname`、`password`、`confirmPassword`、`recipientName`、`recipientPhone`、`shippingAddress`、`username`）。错误使用 `role="alert"`，成功提示使用 `role="status"`。
+输入框必须使用正确的 `<label for>`（可见标签：`昵称`、`密码`、`确认密码`、`收件人姓名`、`收件手机号`、`收件地址`、`快递公司`、`快递单号`、`管理员用户名`、`管理员密码`），并保留 `name` 属性（`nickname`、`password`、`confirmPassword`、`recipientName`、`recipientPhone`、`shippingAddress`、`carrierCode`、`trackingNumber`、`username`）。错误使用 `role="alert"`，成功提示使用 `role="status"`。

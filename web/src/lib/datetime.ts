@@ -31,6 +31,14 @@ export function formatTimeWithSeconds(iso: string | null | undefined, timeZone: 
   return dt.toFormat('HH:mm:ss');
 }
 
+/** `2026年12月21日 18:30:05` rendered from a server-calibrated epoch millisecond value. */
+export function formatDateTimeWithSeconds(ms: number, timeZone: string): string {
+  if (!Number.isFinite(ms)) return '';
+  const dt = DateTime.fromMillis(ms, { zone: 'utc' }).setZone(safeZone(timeZone));
+  if (!dt.isValid) return '';
+  return dt.toFormat('yyyy年M月d日 HH:mm:ss');
+}
+
 /** `2026.12.21` — editorial date stamp. */
 export function formatDateStamp(iso: string | null | undefined, timeZone: string): string {
   if (!iso) return '';

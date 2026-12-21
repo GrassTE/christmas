@@ -17,6 +17,11 @@ import type {
   SessionInfo,
   ShippingInfo,
   ShippingSaveResult,
+  TrackingEvent,
+  TrackingInfo,
+  TrackingProgress,
+  TrackingSaveResult,
+  UserTrackingInfo,
   UserInfo,
 } from './types';
 
@@ -146,6 +151,60 @@ function normalizeAssignment(raw: unknown): AssignmentInfo | null {
   };
 }
 
+function normalizeTrackingEvent(raw: unknown): TrackingEvent | null {
+  const ro = asRecord(raw);
+  if (!ro) return null;
+  const time = text(ro.time);
+  const context = text(ro.context);
+  if (!time && !context) return null;
+  return {
+    time,
+    context,
+    location: text(ro.location) || null,
+  };
+}
+
+function normalizeTrackingProgress(raw: unknown): TrackingProgress {
+  const ro = asRecord(raw) ?? {};
+  const events = Array.isArray(ro.events)
+    ? ro.events.map(normalizeTrackingEvent).filter((event): event is TrackingEvent => event !== null)
+    : [];
+  return {
+    available: flag(ro.available, events.length > 0),
+    stateCode: ro.stateCode === null || ro.stateCode === undefined ? null : textOrNumber(ro.stateCode) || null,
+    stateLabel: text(ro.stateLabel) || '尚未查询',
+    description: text(ro.description),
+    events,
+    syncedAt: chrono(ro.syncedAt),
+    source: text(ro.source) || null,
+    message: text(ro.message) || null,
+  };
+}
+
+function normalizeTrackingInfo(raw: unknown): TrackingInfo | null {
+  const ro = asRecord(raw);
+  if (!ro) return null;
+  const carrierCode = text(ro.carrierCode);
+  const trackingNumber = text(ro.trackingNumber);
+  if (!carrierCode || !trackingNumber) return null;
+  return {
+    carrierCode,
+    carrierName: text(ro.carrierName) || carrierCode,
+    trackingNumber,
+    submittedAt: chrono(ro.submittedAt) ?? new Date().toISOString(),
+    updatedAt: chrono(ro.updatedAt) ?? new Date().toISOString(),
+    progress: normalizeTrackingProgress(ro.progress),
+  };
+}
+
+function normalizeUserTracking(raw: unknown): UserTrackingInfo {
+  const ro = asRecord(raw) ?? {};
+  return {
+    outgoing: normalizeTrackingInfo(ro.outgoing),
+    incoming: normalizeTrackingInfo(ro.incoming),
+  };
+}
+
 function normalizeParticipant(raw: unknown): AdminParticipant | null {
   const ro = asRecord(raw);
   if (!ro) return null;
@@ -254,6 +313,7 @@ export function parseMe(raw: unknown): MeInfo {
     shipping: normalizeShipping(ro.shipping),
     participation: normalizeParticipation(ro.participation),
     assignment: normalizeAssignment(ro.assignment),
+    tracking: normalizeUserTracking(ro.tracking),
   };
 }
 
@@ -264,6 +324,14 @@ export function parseShippingSave(raw: unknown): ShippingSaveResult {
   return {
     shipping,
     participation: normalizeParticipation(ro.participation),
+    serverTime: serverTimeOf(ro.serverTime),
+  };
+}
+
+export function parseTrackingSave(raw: unknown): TrackingSaveResult {
+  const ro = requireRecord(raw, '快递信息');
+  return {
+    tracking: normalizeUserTracking(ro.tracking),
     serverTime: serverTimeOf(ro.serverTime),
   };
 }

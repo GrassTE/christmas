@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,6 +23,14 @@ import {
   validateRegistrationInput,
   validateShippingInput,
 } from '../src/validators.js';
+import {
+  normalizeKuaidi100Response,
+  queryKuaidi100Official,
+  queryKuaidi100Public,
+  queryTrackingProvider,
+  TrackingProviderError,
+  validateTrackingInput,
+} from '../src/tracking.js';
 
 const testConfig: AppConfig = {
   timezone: 'Asia/Shanghai',
@@ -36,6 +44,13 @@ const testConfig: AppConfig = {
     ssl: false,
     sslRejectUnauthorized: true,
     connectionLimit: 10,
+  },
+  tracking: {
+    provider: 'none',
+    customer: '',
+    key: '',
+    timeoutMs: 8000,
+    refreshCooldownSeconds: 20,
   },
   admin: { username: 'sys-admin', password: 'AdminPass#12345' },
   encryptionKey: randomBytes(32).toString('base64'),
@@ -91,6 +106,33 @@ test('external MySQL settings are loaded and validated from the config file', ()
     assert.equal(minimal.database.ssl, false);
     assert.equal(minimal.database.sslRejectUnauthorized, true);
     assert.equal(minimal.database.connectionLimit, 10);
+    assert.equal(minimal.tracking.provider, 'none');
+    assert.equal(minimal.tracking.refreshCooldownSeconds, 20);
+
+    // Valid tracking API configuration (official Kuaidi100 provider).
+    const trackingPath = path.join(dir, 'tracking.json');
+    writeFileSync(
+      trackingPath,
+      JSON.stringify({
+        ...base,
+        tracking: {
+          provider: 'kuaidi100',
+          customer: 'CUSTOMER',
+          key: 'SECRET',
+          timeoutMs: 5000,
+          refreshCooldownSeconds: 30,
+        },
+      }),
+      'utf8',
+    );
+    const withTracking = loadConfig(trackingPath);
+    assert.deepEqual(withTracking.tracking, {
+      provider: 'kuaidi100',
+      customer: 'CUSTOMER',
+      key: 'SECRET',
+      timeoutMs: 5000,
+      refreshCooldownSeconds: 30,
+    });
 
     const invalidCases: Array<[string, Record<string, unknown>]> = [
       ['missing database', { ...base, database: undefined }],
@@ -102,6 +144,10 @@ test('external MySQL settings are loaded and validated from the config file', ()
       ['bad ssl', { ...base, database: { ...base.database, ssl: 'yes' } }],
       ['bad ssl verifier', { ...base, database: { ...base.database, sslRejectUnauthorized: 'no' } }],
       ['bad connectionLimit', { ...base, database: { ...base.database, connectionLimit: 0 } }],
+      ['bad tracking provider', { ...base, tracking: { provider: 'unknown' } }],
+      ['official provider missing key', { ...base, tracking: { provider: 'kuaidi100', customer: 'c', key: '' } }],
+      ['bad tracking timeout', { ...base, tracking: { provider: 'none', timeoutMs: 100 } }],
+      ['bad cooldown', { ...base, tracking: { provider: 'none', refreshCooldownSeconds: 1 } }],
     ];
     for (const [label, payload] of invalidCases) {
       const file = path.join(dir, 'invalid.json');
@@ -360,4 +406,222 @@ test('SQL migration splitter respects comments, quotes and statement boundaries'
   assert.match(statements[0]!, /^CREATE TABLE demo/);
   assert.match(statements[1]!, /^INSERT INTO demo/);
   assert.match(statements[2]!, /^INSERT INTO demo/);
+});
+
+// ---------------------------------------------------------------------------
+// Shipment tracking validation & provider normalization
+// ---------------------------------------------------------------------------
+
+test('tracking input validates carrier and normalizes tracking numbers', () => {
+  const valid = validateTrackingInput({
+    carrierCode: 'shunfeng',
+    trackingNumber: '  sf 1234-5678  ',
+  });
+  assert.deepEqual(valid, { carrierCode: 'shunfeng', trackingNumber: 'SF1234-5678' });
+
+  const check = (body: Record<string, unknown>, field: string) => {
+    assert.throws(
+      () => validateTrackingInput(body),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.code === 'VALIDATION_ERROR' &&
+        Boolean(error.fields?.[field]),
+    );
+  };
+  check({ carrierCode: 'fake-carrier', trackingNumber: '12345678' }, 'carrierCode');
+  check({ carrierCode: 'shunfeng', trackingNumber: '12345' }, 'trackingNumber');
+  assert.equal(validateTrackingInput({ carrierCode: 'shunfeng', trackingNumber: '12345 67890' }).trackingNumber, '1234567890');
+  check({ carrierCode: 'shunfeng', trackingNumber: '1234#5678' }, 'trackingNumber');
+  check({ carrierCode: 'shunfeng', trackingNumber: 'x'.repeat(41) }, 'trackingNumber');
+  check({}, 'carrierCode');
+});
+
+test('Kuaidi100 responses are normalized to safe event snapshots and state labels', () => {
+  const ok = normalizeKuaidi100Response(
+    {
+      message: 'ok',
+      nu: 'SF1234567890',
+      state: '3',
+      status: '200',
+      ischeck: '1',
+      data: [
+        { time: '2026-12-21 10:00:00', ftime: '2026-12-21 10:00:00', location: '上海市浦东新区', context: '快件已签收，签收人：本人', phone: '13800000000' },
+        { time: '2026-12-21 08:00:00', location: '上海市浦东新区', context: '派送中' },
+        { time: '2026-12-20 20:00:00', location: '', context: '已揽收' },
+      ],
+      extraSecret: 'should not be copied',
+    },
+    'kuaidi100_public',
+  );
+  assert.equal(ok.stateCode, '3');
+  assert.equal(ok.stateLabel, '已签收');
+  assert.equal(ok.source, 'kuaidi100_public');
+  assert.equal(ok.events.length, 3);
+  assert.equal(ok.description, '快件已签收，签收人：本人');
+  assert.deepEqual(ok.events[0], {
+    time: '2026-12-21 10:00:00',
+    context: '快件已签收，签收人：本人',
+    location: '上海市浦东新区',
+  });
+  assert.equal(JSON.stringify(ok).includes('extraSecret'), false);
+  assert.equal(JSON.stringify(ok).includes('phone'), false);
+
+  const inTransit = normalizeKuaidi100Response(
+    { status: '200', message: 'ok', state: '0', data: [{ context: '运输中', time: '2026-12-21 09:00:00' }] },
+    'kuaidi100',
+  );
+  assert.equal(inTransit.stateLabel, '运输中');
+  assert.equal(inTransit.events[0]!.location, null);
+
+  const ascending = normalizeKuaidi100Response(
+    {
+      status: '200',
+      message: 'ok',
+      state: '3',
+      data: [
+        { context: '最早：已揽收', time: '2026-12-20 09:00:00' },
+        { context: '最新：已签收', time: '2026-12-21 11:00:00' },
+        { context: '中间：派送中', time: '2026-12-21 08:00:00' },
+      ],
+    },
+    'kuaidi100_public',
+  );
+  assert.deepEqual(
+    ascending.events.map((event) => event.context),
+    ['最新：已签收', '中间：派送中', '最早：已揽收'],
+  );
+  assert.equal(ascending.description, '最新：已签收');
+
+  const empty = normalizeKuaidi100Response(
+    { status: '200', message: 'ok', state: '0', data: [] },
+    'kuaidi100_public',
+  );
+  assert.equal(empty.stateCode, null);
+  assert.equal(empty.stateLabel, '暂无物流信息');
+  assert.equal(empty.events.length, 0);
+  assert.match(empty.description, /未返回物流轨迹/);
+
+  const notFound = normalizeKuaidi100Response(
+    {
+      status: '200',
+      message: 'ok',
+      state: '3',
+      data: [{ time: '2026-11-26 18:30:37', context: '查无结果' }],
+    },
+    'kuaidi100_public',
+  );
+  assert.equal(notFound.stateCode, null);
+  assert.equal(notFound.stateLabel, '暂无物流信息');
+  assert.equal(notFound.events.length, 0);
+  assert.match(notFound.description, /暂未查询到/);
+
+  const unknownState = normalizeKuaidi100Response(
+    { status: '200', message: 'ok', state: '99', data: [{ context: '已更新', time: '2026-12-21 09:00:00' }] },
+    'kuaidi100',
+  );
+  assert.equal(unknownState.stateCode, '99');
+  assert.equal(unknownState.stateLabel, '物流更新');
+
+  assert.throws(
+    () => normalizeKuaidi100Response({ status: '400', message: '参数错误', data: [] }, 'kuaidi100_public'),
+    (error: unknown) => error instanceof TrackingProviderError && /参数错误/.test(error.message),
+  );
+  assert.throws(
+    () => normalizeKuaidi100Response(null, 'kuaidi100_public'),
+    (error: unknown) => error instanceof TrackingProviderError,
+  );
+});
+
+test('Kuaidi100 public and official providers build correct requests and handle failures', async () => {
+  const baseConfig: AppConfig = {
+    ...testConfig,
+    tracking: {
+      provider: 'kuaidi100_public',
+      customer: '',
+      key: '',
+      timeoutMs: 5000,
+      refreshCooldownSeconds: 20,
+    },
+  };
+  const sample = JSON.stringify({
+    status: '200',
+    message: 'ok',
+    state: '5',
+    data: [{ time: '2026-12-21 12:00:00', context: '派送中', location: '上海市' }],
+  });
+
+  let capturedPublic = '';
+  const publicFetcher = async (url: string | URL | Request) => {
+    capturedPublic = String(url);
+    return new Response(sample, { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const publicResult = await queryKuaidi100Public(
+    baseConfig,
+    'shunfeng',
+    'SF1234567890',
+    publicFetcher as typeof fetch,
+  );
+  assert.match(capturedPublic, /^https:\/\/www\.kuaidi100\.com\/query\?/);
+  const publicUrl = new URL(capturedPublic);
+  assert.equal(publicUrl.searchParams.get('type'), 'shunfeng');
+  assert.equal(publicUrl.searchParams.get('postid'), 'SF1234567890');
+  assert.equal(publicResult.stateLabel, '派送中');
+  assert.equal(publicResult.source, 'kuaidi100_public');
+
+  const officialConfig: AppConfig = {
+    ...baseConfig,
+    tracking: {
+      provider: 'kuaidi100',
+      customer: 'CUSTOMER123',
+      key: 'SECRET_KEY',
+      timeoutMs: 5000,
+      refreshCooldownSeconds: 20,
+    },
+  };
+  let capturedBody = '';
+  const officialFetcher = async (_url: string | URL | Request, init?: RequestInit) => {
+    capturedBody = String(init?.body ?? '');
+    return new Response(sample, { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const officialResult = await queryKuaidi100Official(
+    officialConfig,
+    'zhongtong',
+    '7612345678901',
+    officialFetcher as typeof fetch,
+  );
+  const form = new URLSearchParams(capturedBody);
+  const param = form.get('param')!;
+  assert.equal(form.get('customer'), 'CUSTOMER123');
+  assert.deepEqual(JSON.parse(param), { com: 'zhongtong', num: '7612345678901' });
+  assert.equal(
+    form.get('sign'),
+    createHash('md5').update(`${param}SECRET_KEYCUSTOMER123`, 'utf8').digest('hex').toUpperCase(),
+  );
+  assert.equal(officialResult.source, 'kuaidi100');
+  assert.equal(officialResult.stateLabel, '派送中');
+
+  // Provider selection and safe failures.
+  await assert.rejects(
+    () => queryTrackingProvider({ ...baseConfig, tracking: { ...baseConfig.tracking, provider: 'none' } }, 'shunfeng', 'SF1234567890'),
+    (error: unknown) => error instanceof TrackingProviderError && /未配置/.test(error.message),
+  );
+  await assert.rejects(
+    () => queryTrackingProvider(baseConfig, 'other', 'ABC123456'),
+    (error: unknown) => error instanceof TrackingProviderError && /暂不支持自动查询/.test(error.message),
+  );
+  const timeoutFetcher = async () => {
+    const error = new Error('timed out');
+    error.name = 'TimeoutError';
+    throw error;
+  };
+  await assert.rejects(
+    () => queryKuaidi100Public(baseConfig, 'shunfeng', 'SF1234567890', timeoutFetcher as typeof fetch),
+    (error: unknown) => error instanceof TrackingProviderError && /超时/.test(error.message),
+  );
+  const failingHttpFetcher = async () =>
+    new Response('server error', { status: 503, headers: { 'Content-Type': 'text/plain' } });
+  await assert.rejects(
+    () => queryKuaidi100Public(baseConfig, 'shunfeng', 'SF1234567890', failingHttpFetcher as typeof fetch),
+    (error: unknown) => error instanceof TrackingProviderError && /响应异常/.test(error.message),
+  );
 });

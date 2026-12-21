@@ -15,6 +15,7 @@ import {
 import { AppError } from './errors.js';
 import { generateFullShuffle, isValidFullShuffle } from './shuffle.js';
 import { formatInZone } from './time.js';
+import { getTrackingForUser, type UserTrackingView } from './tracking.js';
 import type { ShippingInput } from './validators.js';
 
 export type ExchangeStatus = 'collecting' | 'completed';
@@ -63,6 +64,7 @@ export interface UserDashboardResponse {
   shipping: ShippingView | null;
   participation: ParticipationView;
   assignment: AssignmentView | null;
+  tracking: UserTrackingView;
 }
 
 export interface AdminOverviewResponse {
@@ -296,6 +298,7 @@ export async function getUserDashboard(
           shippingUpdatedAt: shipping?.updatedAt ?? null,
         },
         assignment: null,
+        tracking: await getTrackingForUser(conn, config, user.id),
       };
     }
 
@@ -338,6 +341,7 @@ export async function getUserDashboard(
       'SELECT updated_at FROM shipping_profiles WHERE user_id = ? LIMIT 1',
       [user.id],
     );
+    const tracking = await getTrackingForUser(conn, config, user.id);
 
     return {
       serverTime: new Date(nowMs).toISOString(),
@@ -352,6 +356,7 @@ export async function getUserDashboard(
         shippingUpdatedAt: assignment === null || !ownProfile ? null : iso(ownProfile.updated_at),
       },
       assignment,
+      tracking,
     };
   });
 }
@@ -555,6 +560,64 @@ export async function updateDeadline(
       now,
     );
   });
+  return getAdminOverview(pool, config, adminUsername);
+}
+
+export const RESTART_MIN_MINUTES = 1;
+export const RESTART_MAX_MINUTES = 10080;
+
+/**
+ * Start a new round by resetting the countdown. Destructive to the previous
+ * round's derived data (assignments and submitted tracking numbers) but keeps
+ * accounts, sessions, shipping profiles and the audit history.
+ * Works from any phase, including after a completed draw.
+ */
+export async function restartCountdown(
+  pool: Pool,
+  config: AppConfig,
+  adminUsername: string,
+  durationMinutes: number,
+): Promise<AdminOverviewResponse> {
+  if (
+    !Number.isInteger(durationMinutes) ||
+    durationMinutes < RESTART_MIN_MINUTES ||
+    durationMinutes > RESTART_MAX_MINUTES
+  ) {
+    throw new AppError(400, 'VALIDATION_ERROR', '请检查填写内容。', {
+      fields: { durationMinutes: '倒计时时长必须是 1–10080 分钟的整数。' },
+    });
+  }
+
+  await withTransaction(pool, async (conn) => {
+    const state = await loadState(conn, true);
+    const nowMs = await getNowMs(conn);
+    const now = new Date(nowMs);
+    const targetMs = nowMs + durationMinutes * 60_000;
+    const wasDrawn = state.status === 'completed';
+
+    // Derived data from the previous round must not leak into the new round.
+    // Delete tracking first (FK -> assignments), then assignments. Accounts,
+    // sessions, shipping profiles and audit history are intentionally kept.
+    await exec(conn, 'DELETE FROM shipments');
+    await exec(conn, 'DELETE FROM assignments');
+    await exec(
+      conn,
+      `UPDATE exchange_state
+          SET status = 'collecting', deadline_at = ?, drawn_at = NULL, updated_at = ?
+        WHERE id = 1`,
+      [new Date(targetMs), now],
+    );
+
+    const when = formatInZone(new Date(targetMs), config.timezone, 'yyyy-MM-dd HH:mm');
+    await insertAudit(
+      conn,
+      adminUsername,
+      'countdown_restarted',
+      `${wasDrawn ? '清除上一轮开奖结果与快递单号，' : ''}重新开始倒计时：截止时间设为 ${when}（${config.timezone}），保留账号与收件信息`,
+      now,
+    );
+  });
+
   return getAdminOverview(pool, config, adminUsername);
 }
 

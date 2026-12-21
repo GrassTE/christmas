@@ -1,10 +1,11 @@
-import { useCallback, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { Check, Clock3, Copy, Lock, LogOut, UserRound } from 'lucide-react';
 import { Brand } from '../components/Brand';
 import { Countdown } from '../components/Countdown';
 import { FormAlert, TextAreaField, TextField } from '../components/FormControls';
 import { LoadErrorPanel, PageLoader, Spinner } from '../components/Feedback';
+import { IncomingTrackingCard, OutgoingTrackingCard } from '../components/TrackingPanels';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { usePolling } from '../hooks/usePolling';
@@ -28,6 +29,8 @@ import type {
   ExchangePhase,
   MeInfo,
   ShippingInfo,
+  TrackingInfo,
+  TrackingSaveResult,
 } from '../lib/types';
 import {
   addressCharCount,
@@ -188,6 +191,8 @@ export default function UserDashboard() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [refreshingTracking, setRefreshingTracking] = useState(false);
+  const lastAutoTrackingRefreshRef = useRef(0);
 
   const hydrateForm = useCallback((data: MeInfo) => {
     if (dirtyRef.current) return;
@@ -220,6 +225,60 @@ export default function UserDashboard() {
   });
   const me = poll.data;
   const nickname = me?.user.nickname ?? auth.user?.nickname ?? '';
+
+  function handleTrackingSaved(result: TrackingSaveResult) {
+    poll.setData((prev) =>
+      prev ? { ...prev, tracking: result.tracking, serverTime: result.serverTime } : prev,
+    );
+  }
+
+  async function refreshTrackingFromServer(notify: boolean) {
+    if (refreshingTracking) return;
+    setRefreshingTracking(true);
+    try {
+      const result = await api.refreshTracking();
+      poll.setData((prev) =>
+        prev ? { ...prev, tracking: result.tracking, serverTime: result.serverTime } : prev,
+      );
+      if (notify) toast.showToast('物流进度已刷新。');
+    } catch (error) {
+      if (isUnauthorizedError(error)) {
+        auth.setUser(null);
+        toast.showToast('登录已失效，请重新登录。');
+        return;
+      }
+      if (notify) toast.showToast(getErrorMessage(error, '物流进度刷新失败，请稍后再试。'));
+    } finally {
+      setRefreshingTracking(false);
+    }
+  }
+
+  // When tracking info first appears (or its snapshot is old), ask the server
+  // to query the courier API once. The server enforces its own cooldown.
+  useEffect(() => {
+    if (!me || me.exchange.phase !== 'drawn') return;
+    const records: TrackingInfo[] = [];
+    if (me.tracking?.outgoing) records.push(me.tracking.outgoing);
+    if (me.tracking?.incoming) records.push(me.tracking.incoming);
+    if (records.length === 0) return;
+    const now = Date.now();
+    const stale = records.some((record) => {
+      const synced = record.progress.syncedAt ? Date.parse(record.progress.syncedAt) : NaN;
+      return !Number.isFinite(synced) || now - synced > 120_000;
+    });
+    if (!stale) return;
+    if (now - lastAutoTrackingRefreshRef.current < 45_000) return;
+    lastAutoTrackingRefreshRef.current = now;
+    void refreshTrackingFromServer(false);
+    // Intentionally keyed on tracking freshness/identifiers only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    me?.exchange.phase,
+    me?.tracking?.outgoing?.trackingNumber,
+    me?.tracking?.outgoing?.progress.syncedAt,
+    me?.tracking?.incoming?.trackingNumber,
+    me?.tracking?.incoming?.progress.syncedAt,
+  ]);
 
   async function handleLogout() {
     if (loggingOut) return;
@@ -612,7 +671,22 @@ export default function UserDashboard() {
         ) : null}
 
         {phase === 'drawn' && me.assignment ? (
-          <AssignmentCard assignment={me.assignment} timezone={timezone} />
+          <>
+            <AssignmentCard assignment={me.assignment} timezone={timezone} />
+            <OutgoingTrackingCard
+              tracking={me.tracking.outgoing}
+              timezone={timezone}
+              refreshing={refreshingTracking}
+              onRefresh={() => void refreshTrackingFromServer(true)}
+              onSaved={handleTrackingSaved}
+            />
+            <IncomingTrackingCard
+              tracking={me.tracking.incoming}
+              timezone={timezone}
+              refreshing={refreshingTracking}
+              onRefresh={() => void refreshTrackingFromServer(true)}
+            />
+          </>
         ) : null}
 
         {phase === 'drawn' && !me.assignment ? (

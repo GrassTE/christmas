@@ -110,6 +110,61 @@ export function TextField({
   );
 }
 
+interface SelectFieldProps {
+  id: string;
+  name: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: ReadonlyArray<{ value: string; label: string }>;
+  testId: string;
+  error?: string;
+  hint?: ReactNode;
+  placeholder?: string;
+  disabled?: boolean;
+}
+
+export function SelectField({
+  id,
+  name,
+  label,
+  value,
+  onChange,
+  options,
+  testId,
+  error,
+  hint,
+  placeholder,
+  disabled,
+}: SelectFieldProps) {
+  return (
+    <FieldShell id={id} label={label} error={error} hint={hint}>
+      {(describedBy) => (
+        <select
+          id={id}
+          name={name}
+          className="text-input select-input"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          data-testid={testId}
+          disabled={disabled}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy}
+        >
+          <option value="" disabled>
+            {placeholder ?? `请选择${label}`}
+          </option>
+          {options.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      )}
+    </FieldShell>
+  );
+}
+
 interface PasswordFieldProps {
   id: string;
   name: string;

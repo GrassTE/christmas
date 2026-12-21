@@ -12,9 +12,9 @@ import { usePageTitle } from '../hooks/usePageTitle';
 import { api, getErrorMessage, isApiError, isUnauthorizedError } from '../lib/api';
 import {
   deadlineInputToUtcIso,
+  formatDateTimeWithSeconds,
   formatLongDateTime,
   formatShortDateTime,
-  formatTimeWithSeconds,
   timezoneLabel,
   toDeadlineInput,
 } from '../lib/datetime';
@@ -36,8 +36,20 @@ const PHASE_HINTS: Record<ExchangePhase, string> = {
 
 const AUDIT_ACTION_LABELS: Record<string, string> = {
   deadline_updated: '截止时间更新',
+  countdown_restarted: '重新开始倒计时',
   draw_completed: '完成开奖',
 };
+
+const RESTART_DURATIONS = [
+  { minutes: 1, label: '1 分钟' },
+  { minutes: 5, label: '5 分钟' },
+  { minutes: 10, label: '10 分钟' },
+  { minutes: 30, label: '30 分钟' },
+  { minutes: 60, label: '1 小时' },
+  { minutes: 1440, label: '1 天' },
+  { minutes: 4320, label: '3 天' },
+  { minutes: 10080, label: '7 天' },
+] as const;
 
 function auditActionLabel(action: string): string {
   return AUDIT_ACTION_LABELS[action] ?? action;
@@ -137,8 +149,15 @@ export default function AdminDashboard() {
   const [drawSuccess, setDrawSuccess] = useState<string | null>(null);
   const [drawing, setDrawing] = useState(false);
 
+  const [restartDurationMinutes, setRestartDurationMinutes] = useState(10);
+  const [restartConfirming, setRestartConfirming] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [restartError, setRestartError] = useState<string | null>(null);
+  const [restartSuccess, setRestartSuccess] = useState<string | null>(null);
+
   const [loggingOut, setLoggingOut] = useState(false);
   const offsetRef = useRef(0);
+  const [serverNowMs, setServerNowMs] = useState(0);
 
   const syncDeadline = useCallback((data: AdminOverview, force = false) => {
     const next = data.exchange.deadlineAt
@@ -172,13 +191,21 @@ export default function AdminDashboard() {
   });
   const overview = poll.data;
 
-  // Keep the calibrated "server now" used for deadline validation in sync with
-  // every overview response (never trust the browser's own clock).
+  // Keep the calibrated "server now" used for the live server clock and
+  // deadline validation in sync with every overview response. The display
+  // ticks locally once per second from that server-derived offset (never from
+  // the browser's raw clock).
   useEffect(() => {
     if (!overview) return;
     const serverMs = Date.parse(overview.serverTime);
-    if (Number.isFinite(serverMs)) offsetRef.current = serverMs - Date.now();
-  }, [overview]);
+    if (!Number.isFinite(serverMs)) return;
+    offsetRef.current = serverMs - Date.now();
+    setServerNowMs(serverMs);
+    const timer = window.setInterval(() => {
+      setServerNowMs(Date.now() + offsetRef.current);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [overview?.serverTime]);
 
   function applyOverview(next: AdminOverview, forceDeadline = false) {
     poll.setData(next);
@@ -235,12 +262,20 @@ export default function AdminDashboard() {
   const completed = exchange.status === 'completed' || phase === 'drawn';
   const verification = assignments ? verifyShuffle(assignments, minParticipants) : null;
   const missing = Math.max(0, minParticipants - exchange.eligibleCount);
+  const serverClockMs = serverNowMs || Date.parse(overview.serverTime);
 
   const deadlineLabel = exchange.deadlineAt
     ? `${formatLongDateTime(exchange.deadlineAt, tz)} · ${tz}`
     : '尚未设置截止时间';
 
   const canDraw = phase === 'pending_draw';
+  const restartDurationLabel =
+    RESTART_DURATIONS.find((option) => option.minutes === restartDurationMinutes)?.label ??
+    `${restartDurationMinutes} 分钟`;
+  const restartPreviewLabel = formatLongDateTime(
+    new Date(serverClockMs + restartDurationMinutes * 60_000).toISOString(),
+    tz,
+  );
 
   let drawText: string;
   let drawReason: string;
@@ -257,7 +292,7 @@ export default function AdminDashboard() {
     drawText = `至少需要 ${minParticipants} 位已填写收件信息的参与者才能开奖。请先延长截止时间。`;
     drawReason = `人数不足，无法开奖（当前 ${exchange.eligibleCount} 位 / 至少 ${minParticipants} 位）。`;
   } else {
-    drawText = '本轮已开奖，配对结果已锁定，不再接受任何修改。';
+    drawText = '本轮已开奖，配对结果已锁定，不再接受任何修改。如需再次测试，可在左侧使用「重新开始倒计时」开启新一轮。';
     drawReason = '';
   }
 
@@ -268,6 +303,9 @@ export default function AdminDashboard() {
     setDeadlineDirty(dirty);
     setDeadlineError(null);
     setDeadlineSuccess(null);
+    setRestartConfirming(false);
+    setRestartError(null);
+    setRestartSuccess(null);
   }
 
   function handleDeadlineReset() {
@@ -283,6 +321,9 @@ export default function AdminDashboard() {
     if (savingDeadline) return;
     setDeadlineError(null);
     setDeadlineSuccess(null);
+    setRestartConfirming(false);
+    setRestartError(null);
+    setRestartSuccess(null);
 
     const local = deadlineInput.trim();
     if (!local) {
@@ -322,6 +363,9 @@ export default function AdminDashboard() {
     if (drawing || !canDraw) return;
     setDrawError(null);
     setDrawSuccess(null);
+    setRestartConfirming(false);
+    setRestartError(null);
+    setRestartSuccess(null);
     setDrawing(true);
     try {
       const next = await api.drawNow();
@@ -336,6 +380,50 @@ export default function AdminDashboard() {
     }
   }
 
+  function handleRestartRequest() {
+    setRestartError(null);
+    setRestartSuccess(null);
+    setRestartConfirming(true);
+  }
+
+  function handleRestartCancel() {
+    if (restarting) return;
+    setRestartConfirming(false);
+    setRestartError(null);
+  }
+
+  async function handleRestartConfirm() {
+    if (restarting) return;
+    setRestarting(true);
+    setRestartError(null);
+    setRestartSuccess(null);
+    try {
+      const next = await api.restartCountdown(restartDurationMinutes);
+      applyOverview(next, true);
+      setRestartConfirming(false);
+      setDeadlineError(null);
+      setDeadlineSuccess(null);
+      setDrawError(null);
+      setDrawSuccess(null);
+      const when = next.exchange.deadlineAt
+        ? formatLongDateTime(next.exchange.deadlineAt, tz)
+        : '已设置';
+      const message = `倒计时已重新开始，新的截止时间为 ${when}（${tz}）。`;
+      setRestartSuccess(message);
+      toast.showToast(message);
+    } catch (error) {
+      if (isUnauthorizedError(error)) {
+        auth.setAdmin(null);
+        toast.showToast('管理员登录已失效，请重新登录。');
+        return;
+      }
+      setRestartError(getErrorMessage(error, '重新开始倒计时失败，请稍后再试。'));
+      if (isApiError(error) && error.status === 409) poll.refresh();
+    } finally {
+      setRestarting(false);
+    }
+  }
+
   return (
     <div className="app-shell" data-testid="admin-dashboard">
       <AdminHeader username={adminName} loggingOut={loggingOut} onLogout={handleLogout} />
@@ -346,11 +434,20 @@ export default function AdminDashboard() {
             <h1 className="page-title">活动管理</h1>
             <p className="page-sub">
               所有时间按 {timezoneLabel(tz)} 显示和填写（活动时区：{tz}）
-              <span className="dot-sep" aria-hidden="true">
-                ·
-              </span>
-              服务器时间 {formatTimeWithSeconds(overview.serverTime, tz)}
             </p>
+          </div>
+          <div className="server-clock" role="group" aria-label="服务器时间">
+            <span className="server-clock__label">服务器时间</span>
+            <time
+              className="server-clock__value"
+              data-testid="admin-server-time"
+              dateTime={new Date(serverClockMs).toISOString()}
+            >
+              {formatDateTimeWithSeconds(serverClockMs, tz)}
+            </time>
+            <span className="server-clock__zone">
+              {timezoneLabel(tz)} · {tz}
+            </span>
           </div>
         </div>
 
@@ -460,6 +557,7 @@ export default function AdminDashboard() {
                   {exchange.drawnAt
                     ? `开奖时间：${formatLongDateTime(exchange.drawnAt, tz)}（${tz}）`
                     : '开奖结果已保存。'}
+                  {' '}如需再次测试，可使用下方「重新开始倒计时」开启新一轮（会清除本轮配对结果与快递单号，保留账号与收件信息）。
                 </span>
               </div>
             ) : null}
@@ -532,6 +630,114 @@ export default function AdminDashboard() {
                 <FormAlert message={deadlineSuccess} testId="admin-deadline-success" tone="success" />
               </form>
             ) : null}
+
+            <div className="restart-panel" data-testid="admin-restart-panel">
+              <div className="restart-panel__row">
+                <div className="restart-panel__intro">
+                  <h3 className="restart-panel__title">重新开始倒计时</h3>
+                  <p className="hint">
+                    一键开启新一轮：清除本轮配对结果与快递单号，恢复为未开奖并重新开放注册；保留账号、登录状态和已填写的收件信息。
+                  </p>
+                </div>
+                <div className="restart-controls">
+                  <div className="restart-duration-field">
+                    <label htmlFor="admin-restart-duration" className="field__label">
+                      倒计时时长
+                    </label>
+                    <select
+                      id="admin-restart-duration"
+                      name="restartDurationMinutes"
+                      className="text-input select-input restart-duration"
+                      data-testid="admin-restart-duration"
+                      value={restartDurationMinutes}
+                      onChange={(event) => {
+                        setRestartDurationMinutes(Number(event.target.value));
+                        setRestartError(null);
+                        setRestartSuccess(null);
+                      }}
+                      disabled={restarting}
+                    >
+                      {RESTART_DURATIONS.map((option) => (
+                        <option key={option.minutes} value={option.minutes}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn--secondary"
+                    data-testid="admin-restart-button"
+                    onClick={handleRestartRequest}
+                    disabled={
+                      restarting ||
+                      restartConfirming ||
+                      savingDeadline ||
+                      drawing
+                    }
+                  >
+                    {restarting ? (
+                      <>
+                        <Spinner size={14} /> 重新开始中…
+                      </>
+                    ) : (
+                      '重新开始倒计时'
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {restartConfirming ? (
+                <div
+                  className="restart-confirm"
+                  role="alertdialog"
+                  aria-labelledby="admin-restart-confirm-title"
+                  aria-describedby="admin-restart-confirm-desc"
+                >
+                  <p id="admin-restart-confirm-title">
+                    <strong>确认开启新一轮？</strong>
+                  </p>
+                  <p id="admin-restart-confirm-desc">
+                    将重新开始 {restartDurationLabel} 的倒计时，并清除本轮配对结果和已提交的快递单号、恢复为未开奖、重新开放注册。
+                  </p>
+                  <p>
+                    保留现有账号、登录状态与已填写的收件信息；历史操作日志保留。新截止时间约为{' '}
+                    {restartPreviewLabel}（{timezoneLabel(tz)}）。
+                  </p>
+                  <p className="restart-confirm__warning">此操作清除的配对结果和快递单号无法恢复。</p>
+                  <div className="restart-confirm__actions">
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      data-testid="admin-restart-confirm"
+                      onClick={() => void handleRestartConfirm()}
+                      disabled={restarting}
+                      aria-busy={restarting}
+                    >
+                      {restarting ? (
+                        <>
+                          <Spinner size={15} /> 重新开始中…
+                        </>
+                      ) : (
+                        '确认重新开始'
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--secondary"
+                      data-testid="admin-restart-cancel"
+                      onClick={handleRestartCancel}
+                      disabled={restarting}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              <FormAlert message={restartError} testId="admin-restart-error" />
+              <FormAlert message={restartSuccess} testId="admin-restart-success" tone="success" />
+            </div>
           </section>
 
           {/* Draw */}

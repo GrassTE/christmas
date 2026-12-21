@@ -6,6 +6,7 @@ import {
   parsePublicConfig,
   parseSession,
   parseShippingSave,
+  parseTrackingSave,
   parseUserAuth,
 } from './normalize';
 import type {
@@ -18,6 +19,8 @@ import type {
   SessionInfo,
   ShippingPayload,
   ShippingSaveResult,
+  TrackingPayload,
+  TrackingSaveResult,
   UserInfo,
 } from './types';
 
@@ -244,6 +247,18 @@ export const api = {
     );
   },
 
+  saveTracking(payload: TrackingPayload): Promise<TrackingSaveResult> {
+    return request('/api/me/tracking', { method: 'PUT', body: payload }).then((raw) =>
+      parseOrThrow(parseTrackingSave, raw),
+    );
+  },
+
+  refreshTracking(): Promise<TrackingSaveResult> {
+    return request('/api/me/tracking/refresh', { method: 'POST' }).then((raw) =>
+      parseOrThrow(parseTrackingSave, raw),
+    );
+  },
+
   adminLogin(payload: AdminCredentialsPayload): Promise<AdminInfo> {
     return request('/api/admin/auth/login', { method: 'POST', body: payload }).then((raw) =>
       parseOrThrow(parseAdminAuth, raw),
@@ -262,6 +277,13 @@ export const api = {
     return request('/api/admin/deadline', { method: 'PUT', body: { deadlineAt } }).then((raw) =>
       parseOrThrow(parseAdminOverview, raw),
     );
+  },
+
+  restartCountdown(durationMinutes: number): Promise<AdminOverview> {
+    return request('/api/admin/countdown/restart', {
+      method: 'POST',
+      body: { durationMinutes },
+    }).then((raw) => parseOrThrow(parseAdminOverview, raw));
   },
 
   drawNow(): Promise<AdminOverview> {

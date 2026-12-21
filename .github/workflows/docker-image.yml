@@ -1,0 +1,144 @@
+name: Build Docker image
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test:unit
+
+  image:
+    name: Build image (linux/amd64) and export artifact
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute image references
+        id: meta
+        run: |
+          echo "ghcr=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "sha_short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: |
+            gift-exchange:latest
+            ${{ steps.meta.outputs.ghcr }}:latest
+            ${{ steps.meta.outputs.ghcr }}:sha-${{ steps.meta.outputs.sha_short }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify image
+        run: |
+          docker image inspect gift-exchange:latest --format '{{.Id}} | {{.Architecture}} | {{.Size}} bytes'
+          # config/app.json contains secrets and must be mounted at runtime, never baked in.
+          if docker run --rm --entrypoint sh gift-exchange:latest -c 'test -e /app/config/app.json'; then
+            echo "ERROR: /app/config/app.json is baked into the image; refusing to publish." >&2
+            exit 1
+          fi
+          docker run --rm --entrypoint node gift-exchange:latest --version
+
+      - name: Export image file
+        run: |
+          mkdir -p image-artifact
+          docker save gift-exchange:latest | gzip -9 > image-artifact/gift-exchange-image-amd64.tar.gz
+          (cd image-artifact && sha256sum gift-exchange-image-amd64.tar.gz > SHA256SUMS.txt)
+          cat > image-artifact/README.txt <<EOF
+          Gift Exchange Docker image (linux/amd64)
+          Commit: ${GITHUB_SHA}
+          Built at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          GHCR tag: ${{ steps.meta.outputs.ghcr }}:sha-${{ steps.meta.outputs.sha_short }}
+
+          Load:
+            gzip -dc gift-exchange-image-amd64.tar.gz | docker load
+
+          Run (mount config; never put config/app.json in the image):
+            docker run -d --name gift-exchange --restart unless-stopped -p 8080:3000 -v "\$PWD/config:/app/config:ro" gift-exchange:latest
+
+          Or with Docker Compose (image is already loaded as gift-exchange:latest):
+            docker compose up -d --no-build
+          EOF
+          ls -lh image-artifact
+          cat image-artifact/SHA256SUMS.txt
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gift-exchange-image-amd64-${{ steps.meta.outputs.sha_short }}
+          path: image-artifact/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Push image to GHCR
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+        run: |
+          docker push "${{ steps.meta.outputs.ghcr }}:sha-${{ steps.meta.outputs.sha_short }}"
+          docker push "${{ steps.meta.outputs.ghcr }}:latest"
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### Docker image built"
+            echo
+            echo "- Artifact: \`gift-exchange-image-amd64-${{ steps.meta.outputs.sha_short }}\` (tar.gz, 30 days)"
+            echo "- Load: \`gzip -dc gift-exchange-image-amd64.tar.gz | docker load\` → \`gift-exchange:latest\`"
+            echo "- GHCR: \`${{ steps.meta.outputs.ghcr }}:sha-${{ steps.meta.outputs.sha_short }}\` / \`:latest\` (push only on master/tags)"
+            echo "- Config is **not** baked into the image; mount your config directory at \`/app/config\`."
+          } >> "$GITHUB_STEP_SUMMARY"

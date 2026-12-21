@@ -11,6 +11,13 @@
     "sslRejectUnauthorized": true,
     "connectionLimit": 10
   },
+  "tracking": {
+    "provider": "kuaidi100_public",
+    "customer": "",
+    "key": "",
+    "timeoutMs": 8000,
+    "refreshCooldownSeconds": 20
+  },
   "admin": {
     "username": "admin",
     "password": "CHANGE-THIS-admin-password"
